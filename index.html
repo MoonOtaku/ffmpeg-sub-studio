@@ -1,0 +1,873 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FFmpeg 字幕剪辑 &amp; 合并工坊</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #171a21;
+    --panel2: #1f242e;
+    --border: #2c3342;
+    --text: #eef1f6;
+    --muted: #9aa3b2;
+    --accent: #ff5a3c;
+    --accent2: #ffd23f;
+    --green: #3fbf6f;
+    --radius: 12px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 20px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+    gap: 12px;
+    flex-shrink: 0;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 16px; }
+  .header-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .tag {
+    font-size: 12px; font-weight: 700; padding: 3px 10px; border-radius: 999px;
+    background: rgba(63, 191, 111, 0.16); color: #7ce6a2; border: 1px solid rgba(63,191,111,0.35);
+  }
+  .tag.warn { background: rgba(255, 210, 63, 0.14); color: var(--accent2); border-color: rgba(255,210,63,0.35); }
+
+  main {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 1fr 410px;
+    gap: 14px;
+    padding: 14px 20px;
+    min-height: 0;
+  }
+  @media (max-width: 1080px) {
+    body { height: auto; overflow: auto; }
+    main { grid-template-columns: 1fr; }
+  }
+
+  .left-col { display: flex; flex-direction: column; gap: 12px; min-height: 0; overflow-y: auto; }
+  .right-col { display: flex; flex-direction: column; gap: 12px; min-height: 0; }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 12px 14px;
+  }
+
+  .video-box {
+    position: relative;
+    background: #000;
+    border-radius: 10px;
+    overflow: hidden;
+    aspect-ratio: 16 / 9;
+    max-height: 50vh;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  video { width: 100%; height: 100%; object-fit: contain; display: block; }
+  .placeholder {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 10px; color: var(--muted);
+    background: radial-gradient(circle at center, #1b202b, #0e1015);
+  }
+  .sub-overlay {
+    position: absolute; left: 5%; right: 5%; bottom: 28px;
+    text-align: center; pointer-events: none; white-space: pre-line;
+    line-height: 1.35; font-weight: 700; z-index: 5;
+  }
+
+  /* 剪映风：点击跳转 + 刀片切割分段轨道 */
+  .track-head {
+    display: flex; align-items: center; justify-content: space-between;
+    margin-bottom: 8px; font-size: 13px; gap: 10px;
+  }
+  .track-bar {
+    position: relative;
+    height: 48px;
+    background: #12151c;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    display: flex;
+    gap: 3px;
+    padding: 3px;
+    cursor: pointer;
+    user-select: none;
+    overflow: hidden;
+  }
+  .track-seg {
+    position: relative;
+    height: 100%;
+    background: #273042;
+    border: 2px solid #394660;
+    border-radius: 6px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    font-weight: 700;
+    color: #c5cedd;
+    overflow: hidden;
+    white-space: nowrap;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  .track-seg:hover { background: #313d54; }
+  .track-seg.selected {
+    background: rgba(255, 90, 60, 0.32);
+    border-color: var(--accent);
+    color: #fff;
+    box-shadow: inset 0 0 0 1px rgba(255, 210, 63, 0.45);
+  }
+  .track-playhead {
+    position: absolute; top: 0; bottom: 0; width: 3px;
+    background: var(--accent2);
+    pointer-events: none;
+    z-index: 6;
+    box-shadow: 0 0 8px rgba(255, 210, 63, 0.8);
+  }
+  .track-playhead::before {
+    content: "";
+    position: absolute; top: 0; left: -5px;
+    border-left: 6px solid transparent;
+    border-right: 6px solid transparent;
+    border-top: 8px solid var(--accent2);
+  }
+  .track-actions { display: flex; align-items: center; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+
+  .btn {
+    border: 1px solid var(--border); background: var(--panel2); color: var(--text);
+    padding: 7px 12px; border-radius: 8px; cursor: pointer; font-weight: 700; font-size: 13px;
+    transition: 0.14s; white-space: nowrap;
+  }
+  .btn:hover { border-color: #4f5b75; background: #262d3a; }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn.primary:hover { filter: brightness(1.08); }
+  .btn.yellow { background: var(--accent2); border-color: var(--accent2); color: #12100e; }
+  .btn.green { background: var(--green); border-color: var(--green); color: #0c1a12; }
+  .btn.sm { padding: 4px 8px; font-size: 12px; }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+  /* 合并片段篮子 */
+  .clips-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; min-height: 36px; align-items: center; }
+  .clip-chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    background: var(--panel2); border: 1px solid var(--border);
+    padding: 5px 10px; border-radius: 8px; font-size: 12px;
+  }
+  .clip-chip strong { color: var(--accent2); }
+  .clip-chip button {
+    border: none; background: transparent; color: var(--muted); cursor: pointer;
+    font-size: 13px; padding: 0 3px;
+  }
+  .clip-chip button:hover { color: #fff; }
+
+  /* 紧凑样式栏 */
+  .style-bar { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; font-size: 12px; }
+  .style-item { display: flex; align-items: center; gap: 6px; }
+  .style-item input[type="range"] { width: 76px; accent-color: var(--accent); }
+  .style-item select {
+    background: var(--panel2); border: 1px solid var(--border); color: var(--text);
+    padding: 4px 6px; border-radius: 6px; font-size: 12px;
+  }
+
+  /* 进度条 */
+  .prog-track {
+    height: 10px; background: var(--panel2); border-radius: 999px; overflow: hidden;
+    border: 1px solid var(--border); margin: 8px 0 6px;
+  }
+  .prog-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--accent2)); transition: width 0.2s; }
+  .status-row { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--muted); gap: 8px; }
+  .err-box {
+    margin-top: 8px; padding: 8px; border-radius: 8px; font-size: 12px;
+    background: rgba(255,90,60,0.15); border: 1px solid rgba(255,90,60,0.4); color: #ffb4a6;
+    white-space: pre-wrap; display: none;
+  }
+
+  /* 右侧字幕清单 */
+  .sub-card { flex: 1; display: flex; flex-direction: column; min-height: 0; padding: 12px; }
+  .sub-top { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
+  .sub-search {
+    flex: 1; background: var(--panel2); border: 1px solid var(--border); color: var(--text);
+    padding: 7px 10px; border-radius: 8px; font-size: 13px; outline: none;
+  }
+  .sub-search:focus { border-color: var(--accent2); }
+  .sub-hint { font-size: 11px; color: var(--muted); margin-bottom: 8px; display: flex; justify-content: space-between; }
+  .sub-list {
+    flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 6px;
+    padding-right: 4px;
+  }
+  .sub-item {
+    background: var(--panel2); border: 1px solid transparent; border-radius: 8px;
+    padding: 8px 10px; cursor: pointer; transition: 0.12s;
+  }
+  .sub-item:hover { border-color: #465066; background: #252b37; }
+  .sub-item.active { border-color: var(--accent2); background: rgba(255, 210, 63, 0.12); }
+  .sub-item-head { font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+  .sub-text { font-size: 13px; line-height: 1.45; white-space: pre-wrap; color: var(--text); }
+  .sub-edit {
+    width: 100%; background: #0f1115; color: var(--accent2); border: 1px solid var(--accent2);
+    border-radius: 6px; padding: 6px; font-family: inherit; font-size: 13px; resize: vertical;
+  }
+  footer.promo-bar {
+    flex-shrink: 0;
+    background: linear-gradient(90deg, #1b1815, #221d16, #1b1815);
+    border-top: 1px solid rgba(255, 210, 63, 0.30);
+    padding: 7px 20px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    font-size: 12px;
+    flex-wrap: wrap;
+  }
+  .promo-warn { color: var(--accent2); font-weight: 800; }
+  .promo-links { display: flex; align-items: center; gap: 14px; color: #d6dce8; flex-wrap: wrap; }
+  .promo-links b { color: #7ce6a2; }
+  .copy-tag {
+    cursor: pointer; padding: 2px 7px; border-radius: 5px;
+    background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.14);
+    transition: 0.12s;
+  }
+  .copy-tag:hover { border-color: var(--accent2); color: var(--accent2); }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>🎬 FFmpeg 字幕剪辑 &amp; 合并工坊</span>
+    <span class="tag warn">by 月下的otaku · 免费开源</span>
+    <span id="envTag" class="tag">检测中…</span>
+  </div>
+  <div class="header-actions">
+    <button class="btn primary" onclick="pickFile('video')">📂 选择视频</button>
+    <button class="btn" onclick="pickFile('srt')">📝 导入 SRT 字幕</button>
+    <span id="fileBadge" style="font-size:12px;color:var(--muted)">未加载视频</span>
+  </div>
+</header>
+
+<main>
+  <section class="left-col">
+    <div class="video-box">
+      <video id="player" controls playsinline></video>
+      <div id="subOverlay" class="sub-overlay"></div>
+      <div id="placeholder" class="placeholder">
+        <div style="font-size:40px">🎞️</div>
+        <div style="font-weight:700;color:var(--text)">点进度条/点台词精准定位 → 按「切割」分段 → 选中任意一段直接导出</div>
+        <div style="font-size:12px">支持：单段直接导出 · 多段加入合并列表一键拼接 · 双击台词改错别字</div>
+        <div style="display:flex;gap:10px;margin-top:4px">
+          <button class="btn primary" onclick="pickFile('video')">📂 选择视频</button>
+          <button class="btn" onclick="pickFile('srt')">📝 导入字幕</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 剪映风分段轨道 -->
+    <div class="card">
+      <div class="track-head">
+        <span style="color:var(--accent2);font-weight:700">
+          ✂️ 点击轨道跳转位置 · 按「切割 (S)」分成多段 · 点选任意一段即可导出
+        </span>
+        <span id="selBadge" style="font-weight:700;color:var(--text)">未加载视频</span>
+      </div>
+      <div class="track-bar" id="trackBar">
+        <div class="track-playhead" id="trackPlayhead" style="left:0%"></div>
+      </div>
+      <div class="track-actions">
+        <button class="btn yellow" onclick="splitAtPlayhead()">✂️ 在此处切割 (S)</button>
+        <button class="btn sm" onclick="undoLastCut()">↩ 撤销上一刀</button>
+        <button class="btn sm" onclick="resetCuts()">↺ 清空切割</button>
+        <button class="btn sm" onclick="previewSelected()">▶ 试播选中段</button>
+        <div style="margin-left:auto;display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn" onclick="addSelectedToBasket()">➕ 选中段加入合并</button>
+          <button class="btn primary" id="exportSelBtn" onclick="startExport('clip')">🚀 导出选中片段</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 待合并片段列表 -->
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <strong style="font-size:13px;color:var(--accent2)">🔗 多段合并列表（把挑出来的几段拼成一个精华视频）</strong>
+        <div style="display:flex;gap:8px">
+          <button class="btn sm" onclick="clearBasket()">清空</button>
+          <button class="btn green sm" id="mergeBtn" disabled onclick="startExport('merge')">🔗 一键合并导出 (0段)</button>
+        </div>
+      </div>
+      <div class="clips-list" id="clipsList">
+        <span style="font-size:12px;color:var(--muted)">选中轨道上的某一段后，点「➕ 选中段加入合并」，可多段按顺序拼接</span>
+      </div>
+    </div>
+
+    <!-- 字幕样式与导出进度 -->
+    <div class="card">
+      <div class="style-bar">
+        <label class="style-item" style="font-weight:700;color:var(--text);cursor:pointer">
+          <input type="checkbox" id="burnSub" checked onchange="renderOverlay()"> 压制硬字幕
+        </label>
+        <div class="style-item">
+          <span>字号</span>
+          <input id="fontSize" type="range" min="12" max="42" value="20" oninput="syncStyle()">
+          <strong id="fontSizeVal">20</strong>
+        </div>
+        <div class="style-item">
+          <span>颜色</span>
+          <input id="primaryColor" type="color" value="#ffffff" oninput="syncStyle()">
+          <button class="btn sm" onclick="setColor('#ffffff')">白</button>
+          <button class="btn sm" onclick="setColor('#ffd23f')">黄</button>
+        </div>
+        <div class="style-item">
+          <span>描边</span>
+          <input id="outline" type="range" min="0" max="4" step="0.5" value="1.5" oninput="syncStyle()">
+          <strong id="outlineVal">1.5</strong>
+        </div>
+        <div class="style-item">
+          <span>底距</span>
+          <input id="marginV" type="range" min="5" max="80" value="20" oninput="syncStyle()">
+          <strong id="marginVVal">20</strong>
+        </div>
+        <div class="style-item">
+          <select id="encoder">
+            <option value="nvenc">N卡加速 (NVENC)</option>
+            <option value="x264">CPU 通用 (x264)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="prog-track"><div class="prog-fill" id="progFill"></div></div>
+      <div class="status-row">
+        <span id="statusLabel">就绪</span>
+        <div style="display:flex;gap:8px;align-items:center">
+          <span id="speedLabel"></span>
+          <button class="btn sm" id="cancelBtn" style="display:none" onclick="cancelJob()">停止</button>
+          <button class="btn green sm" id="openDirBtn" style="display:none" onclick="openOutputFolder()">📂 打开输出文件夹</button>
+        </div>
+      </div>
+      <div class="err-box" id="errBox"></div>
+    </div>
+  </section>
+
+  <!-- 右侧：极简字幕台词列表（无起终按钮；单击/双击跳转并暂停，双击编辑） -->
+  <aside class="right-col">
+    <div class="card sub-card">
+      <div class="sub-top">
+        <input id="subSearch" class="sub-search" placeholder="🔍 搜索台词关键词快速定位…" oninput="renderSubList()">
+        <button class="btn sm" id="saveSrtBtn" style="display:none" onclick="saveEditedSrt()">💾 另存SRT</button>
+      </div>
+      <div class="sub-hint">
+        <span id="subCount">未导入字幕</span>
+        <span>单击跳转暂停 · 双击改错别字</span>
+      </div>
+      <div class="sub-list" id="subList">
+        <div style="margin:auto;text-align:center;color:var(--muted);font-size:13px;padding:30px 10px">
+          导入 .srt 字幕后，这里会列出全部时间点和台词<br><br>
+          • 单击某一句 → 视频跳到对应时间点并暂停<br>
+          • 双击某一句 → 保持暂停并直接修改错别字<br>
+          • 定位好后按「✂️ 切割 (S)」即可一刀分段
+        </div>
+      </div>
+    </div>
+  </aside>
+</main>
+
+<footer class="promo-bar">
+  <div class="promo-warn">⚠️ 声明：本软件由「月下的otaku」完全免费分享！如果你是花钱购买的，请立刻找对方退款！</div>
+  <div class="promo-links">
+    <span class="copy-tag" title="点击复制QQ群号" onclick="copyText('1125438244','QQ群号')">💬 交流讨论组 Q群：<b>1125438244</b></span>
+    <span>💼 接商单 / 私人工具定制 / 视频制作：</span>
+    <span class="copy-tag" title="点击复制微信号" onclick="copyText('yongxinjiaoai','微信号')">微信 <b>yongxinjiaoai</b></span>
+    <span class="copy-tag" title="点击复制QQ号" onclick="copyText('1900785416','QQ号')">QQ <b>1900785416</b></span>
+  </div>
+</footer>
+
+<script>
+const state = {
+  videoPath: '',
+  videoName: '',
+  duration: 0,
+  cuts: [],           // 切割点数组（秒），按升序排列
+  cutHistory: [],     // 用于撤销上一刀
+  selectedSegIdx: 0,  // 当前选中的片段索引
+  srtPath: '',
+  srtName: '',
+  cues: [],
+  edited: false,
+  clips: [],          // 合并列表 [{start, end}]
+  activeCueIdx: -1,
+  jobId: '',
+  outputPath: '',
+  previewStopAt: null,
+};
+
+const player = document.getElementById('player');
+const subOverlay = document.getElementById('subOverlay');
+
+function fmtClock(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  const m = Math.floor(s / 60);
+  const r = (s - m * 60).toFixed(1).padStart(4, '0');
+  return `${String(m).padStart(2, '0')}:${r}`;
+}
+
+function getSegments() {
+  if (!state.duration) return [];
+  const pts = [0, ...state.cuts.filter(t => t > 0.1 && t < state.duration - 0.1), state.duration];
+  const segs = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    segs.push({ start: pts[i], end: pts[i + 1] });
+  }
+  return segs;
+}
+
+function getSelectedSegment() {
+  const segs = getSegments();
+  if (!segs.length) return null;
+  const idx = Math.max(0, Math.min(segs.length - 1, state.selectedSegIdx));
+  state.selectedSegIdx = idx;
+  return segs[idx];
+}
+
+async function initEnv() {
+  try {
+    const r = await fetch('/api/env').then(x => x.json());
+    const tag = document.getElementById('envTag');
+    if (r.has_nvenc) {
+      tag.textContent = 'FFmpeg 就绪 · N卡加速';
+    } else {
+      tag.textContent = 'FFmpeg 就绪 · CPU编码';
+      tag.classList.add('warn');
+      document.getElementById('encoder').value = 'x264';
+    }
+  } catch {
+    document.getElementById('envTag').textContent = '后端未连接';
+  }
+  syncStyle();
+}
+
+async function pickFile(kind) {
+  const res = await fetch('/api/pick-file', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ kind }),
+  }).then(r => r.json());
+  if (!res.ok) return;
+
+  if (kind === 'video') {
+    state.videoPath = res.path;
+    state.videoName = res.name;
+    state.duration = res.duration || 0;
+    state.cuts = [];
+    state.cutHistory = [];
+    state.selectedSegIdx = 0;
+    state.clips = [];
+    document.getElementById('fileBadge').textContent =
+      `${res.name} (${res.width}×${res.height} · ${fmtClock(state.duration)} · ${res.size_mb}MB)`;
+    document.getElementById('placeholder').style.display = 'none';
+    player.src = '/api/media?path=' + encodeURIComponent(res.path);
+    renderTrack();
+    renderBasket();
+  } else {
+    state.srtPath = res.path;
+    state.srtName = res.name;
+    state.cues = res.cues || [];
+    state.edited = false;
+    document.getElementById('saveSrtBtn').style.display = 'none';
+    document.getElementById('subCount').textContent = `${res.name}（共 ${state.cues.length} 句）`;
+    renderSubList();
+    renderOverlay();
+  }
+}
+
+/* 渲染分段轨道：点击只跳转并选中对应段，不切割 */
+function renderTrack() {
+  const bar = document.getElementById('trackBar');
+  const segs = getSegments();
+  bar.querySelectorAll('.track-seg').forEach(el => el.remove());
+
+  if (!segs.length) {
+    document.getElementById('selBadge').textContent = '未加载视频';
+    return;
+  }
+  const selSeg = getSelectedSegment();
+  document.getElementById('selBadge').textContent =
+    `当前选中：片段 ${state.selectedSegIdx + 1}/${segs.length}（${fmtClock(selSeg.start)} → ${fmtClock(selSeg.end)}，共 ${(selSeg.end - selSeg.start).toFixed(1)}s）`;
+
+  segs.forEach((seg, idx) => {
+    const el = document.createElement('div');
+    el.className = 'track-seg' + (idx === state.selectedSegIdx ? ' selected' : '');
+    const pct = ((seg.end - seg.start) / state.duration) * 100;
+    el.style.flex = `0 0 calc(${pct}% - ${segs.length > 1 ? 2 : 0}px)`;
+    el.textContent = pct > 10 ? `片段 ${idx + 1} (${(seg.end - seg.start).toFixed(1)}s)` : `#${idx + 1}`;
+    el.title = `点击选中片段 ${idx + 1}（${fmtClock(seg.start)} → ${fmtClock(seg.end)}）并跳转播放头`;
+    el.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+      const rect = bar.getBoundingClientRect();
+      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+      state.previewStopAt = null;
+      state.selectedSegIdx = idx;
+      player.currentTime = ratio * state.duration;
+      renderTrack();
+    });
+    bar.appendChild(el);
+  });
+  updatePlayhead();
+}
+
+/* 点击轨道空白处只跳转不切割 */
+document.getElementById('trackBar').addEventListener('pointerdown', (e) => {
+  if (!state.duration || e.target.classList.contains('track-seg')) return;
+  const bar = document.getElementById('trackBar');
+  const rect = bar.getBoundingClientRect();
+  const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+  const t = ratio * state.duration;
+  state.previewStopAt = null;
+  player.currentTime = t;
+  const segs = getSegments();
+  const hit = segs.findIndex(s => t >= s.start && t <= s.end);
+  if (hit >= 0) state.selectedSegIdx = hit;
+  renderTrack();
+});
+
+function splitAtPlayhead() {
+  if (!state.duration) return;
+  const t = Number(player.currentTime.toFixed(2));
+  if (t <= 0.2 || t >= state.duration - 0.2) return;
+  if (state.cuts.some(c => Math.abs(c - t) < 0.25)) return;
+  state.cutHistory.push([...state.cuts]);
+  state.cuts.push(t);
+  state.cuts.sort((a, b) => a - b);
+  // 切完后默认选中切割点左侧这段（方便直接点导出）
+  const segs = getSegments();
+  const leftIdx = segs.findIndex(s => Math.abs(s.end - t) < 0.05);
+  if (leftIdx >= 0) state.selectedSegIdx = leftIdx;
+  renderTrack();
+}
+
+function undoLastCut() {
+  if (!state.cutHistory.length) return;
+  state.cuts = state.cutHistory.pop();
+  state.selectedSegIdx = Math.min(state.selectedSegIdx, Math.max(0, getSegments().length - 1));
+  renderTrack();
+}
+
+function resetCuts() {
+  if (!state.cuts.length) return;
+  state.cutHistory.push([...state.cuts]);
+  state.cuts = [];
+  state.selectedSegIdx = 0;
+  renderTrack();
+}
+
+function previewSelected() {
+  const seg = getSelectedSegment();
+  if (!seg) return;
+  previewRange(seg.start, seg.end);
+}
+
+function previewRange(s, e) {
+  if (!state.duration) return;
+  state.previewStopAt = e;
+  player.currentTime = s;
+  player.play();
+}
+
+function updatePlayhead() {
+  if (!state.duration) return;
+  document.getElementById('trackPlayhead').style.left = (player.currentTime / state.duration * 100) + '%';
+}
+
+/* 快捷键：空格 播放/暂停，S 切割 */
+window.addEventListener('keydown', e => {
+  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
+  if (!state.duration) return;
+  if (e.code === 'Space') {
+    e.preventDefault();
+    player.paused ? player.play() : player.pause();
+  } else if (e.key === 's' || e.key === 'S') {
+    e.preventDefault();
+    splitAtPlayhead();
+  }
+});
+
+/* 合并列表 */
+function addSelectedToBasket() {
+  const seg = getSelectedSegment();
+  if (!seg || seg.end - seg.start < 0.1) return;
+  state.clips.push({ start: Number(seg.start.toFixed(2)), end: Number(seg.end.toFixed(2)) });
+  renderBasket();
+}
+function removeClip(i) { state.clips.splice(i, 1); renderBasket(); }
+function moveClip(i, dir) {
+  const j = i + dir;
+  if (j < 0 || j >= state.clips.length) return;
+  [state.clips[i], state.clips[j]] = [state.clips[j], state.clips[i]];
+  renderBasket();
+}
+function clearBasket() { state.clips = []; renderBasket(); }
+
+function renderBasket() {
+  const box = document.getElementById('clipsList');
+  const mergeBtn = document.getElementById('mergeBtn');
+  mergeBtn.textContent = `🔗 一键合并导出 (${state.clips.length}段)`;
+  mergeBtn.disabled = state.clips.length === 0;
+  if (!state.clips.length) {
+    box.innerHTML = '<span style="font-size:12px;color:var(--muted)">选中轨道上的某一段后，点「➕ 选中段加入合并」，可多段按顺序拼接</span>';
+    return;
+  }
+  box.innerHTML = state.clips.map((c, i) => `
+    <div class="clip-chip">
+      <strong>#${i + 1}</strong>
+      <span style="cursor:pointer" title="点击试播" onclick="previewRange(${c.start},${c.end})">
+        ${fmtClock(c.start)}–${fmtClock(c.end)} (${(c.end - c.start).toFixed(1)}s)
+      </span>
+      <button title="左移" onclick="moveClip(${i},-1)">◀</button>
+      <button title="右移" onclick="moveClip(${i},1)">▶</button>
+      <button title="删除" onclick="removeClip(${i})">✕</button>
+    </div>
+  `).join('');
+}
+
+/* 字幕清单：单击跳转并暂停，双击保持暂停并改错别字 */
+function renderSubList() {
+  const list = document.getElementById('subList');
+  const kw = (document.getElementById('subSearch').value || '').trim().toLowerCase();
+  if (!state.cues.length) return;
+
+  const frag = document.createDocumentFragment();
+  state.cues.forEach((c, idx) => {
+    if (kw && !c.text.toLowerCase().includes(kw)) return;
+    const el = document.createElement('div');
+    el.className = 'sub-item' + (idx === state.activeCueIdx ? ' active' : '');
+    el.dataset.idx = idx;
+    el.innerHTML = `<div class="sub-item-head">#${idx + 1} · ${fmtClock(c.start)} → ${fmtClock(c.end)}</div><div class="sub-text"></div>`;
+    el.querySelector('.sub-text').textContent = c.text;
+
+    el.onclick = () => {
+      if (el.querySelector('textarea')) return;
+      state.previewStopAt = null;
+      player.pause();
+      player.currentTime = c.start;
+      updatePlayhead();
+      renderOverlay();
+    };
+    el.ondblclick = (e) => {
+      e.stopPropagation();
+      state.previewStopAt = null;
+      player.pause();
+      player.currentTime = c.start;
+      updatePlayhead();
+      const txtDiv = el.querySelector('.sub-text');
+      if (!txtDiv || el.querySelector('textarea')) return;
+      const ta = document.createElement('textarea');
+      ta.className = 'sub-edit';
+      ta.rows = Math.max(2, c.text.split('\n').length);
+      ta.value = c.text;
+      txtDiv.replaceWith(ta);
+      ta.focus();
+      const commit = () => {
+        const nv = ta.value.trim();
+        if (nv && nv !== c.text) {
+          c.text = nv;
+          state.edited = true;
+          document.getElementById('saveSrtBtn').style.display = 'inline-block';
+          renderOverlay();
+        }
+        renderSubList();
+      };
+      ta.onblur = commit;
+      ta.onkeydown = (ke) => { if (ke.key === 'Enter' && !ke.shiftKey) { ke.preventDefault(); commit(); } };
+    };
+    frag.appendChild(el);
+  });
+  list.innerHTML = '';
+  list.appendChild(frag);
+}
+
+async function saveEditedSrt() {
+  if (!state.srtPath || !state.cues.length) return;
+  const r = await fetch('/api/save-srt', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ srt_path: state.srtPath, cues: state.cues }),
+  }).then(x => x.json());
+  if (r.ok) {
+    document.getElementById('statusLabel').textContent = `✅ 修改后的字幕已另存为: ${r.path}`;
+  }
+}
+
+player.addEventListener('timeupdate', () => {
+  updatePlayhead();
+  if (state.previewStopAt !== null && player.currentTime >= state.previewStopAt) {
+    player.pause();
+    state.previewStopAt = null;
+  }
+  renderOverlay();
+});
+
+function setColor(hex) { document.getElementById('primaryColor').value = hex; syncStyle(); }
+
+function syncStyle() {
+  const fs = document.getElementById('fontSize').value;
+  const ol = document.getElementById('outline').value;
+  const mv = document.getElementById('marginV').value;
+  const col = document.getElementById('primaryColor').value;
+  document.getElementById('fontSizeVal').textContent = fs;
+  document.getElementById('outlineVal').textContent = ol;
+  document.getElementById('marginVVal').textContent = mv;
+
+  subOverlay.style.fontSize = Math.round(Number(fs) * 1.15) + 'px';
+  subOverlay.style.color = col;
+  subOverlay.style.bottom = (Number(mv) + 38) + 'px';
+  subOverlay.style.textShadow =
+    `0 0 ${ol * 2}px #000, ${ol}px ${ol}px 0 #000, -${ol}px -${ol}px 0 #000, ${ol}px -${ol}px 0 #000, -${ol}px ${ol}px 0 #000`;
+}
+
+function renderOverlay() {
+  const show = document.getElementById('burnSub').checked;
+  if (!state.cues.length) { subOverlay.textContent = ''; return; }
+  const t = player.currentTime;
+  const idx = state.cues.findIndex(c => t >= c.start && t <= c.end);
+  subOverlay.textContent = (show && idx >= 0) ? state.cues[idx].text : '';
+
+  if (idx !== state.activeCueIdx) {
+    const prev = document.querySelector(`.sub-item[data-idx="${state.activeCueIdx}"]`);
+    if (prev) prev.classList.remove('active');
+    state.activeCueIdx = idx;
+    if (idx >= 0) {
+      const cur = document.querySelector(`.sub-item[data-idx="${idx}"]`);
+      if (cur) {
+        cur.classList.add('active');
+        cur.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      }
+    }
+  }
+}
+
+async function startExport(action) {
+  const errBox = document.getElementById('errBox');
+  errBox.style.display = 'none';
+  if (!state.videoPath) {
+    errBox.textContent = '请先选择一个视频文件！';
+    errBox.style.display = 'block';
+    return;
+  }
+  const seg = getSelectedSegment();
+  const burnSub = document.getElementById('burnSub').checked;
+
+  document.getElementById('exportSelBtn').disabled = true;
+  document.getElementById('mergeBtn').disabled = true;
+  document.getElementById('cancelBtn').style.display = 'inline-block';
+  document.getElementById('openDirBtn').style.display = 'none';
+  document.getElementById('progFill').style.width = '2%';
+  document.getElementById('statusLabel').textContent = '正在启动 FFmpeg…';
+
+  const payload = {
+    action,
+    video_path: state.videoPath,
+    video_duration: state.duration,
+    srt_path: state.srtPath,
+    cues: state.cues,
+    burn_sub: burnSub,
+    start_s: seg ? seg.start : 0,
+    end_s: seg ? seg.end : state.duration,
+    clips: state.clips,
+    fontsize: Number(document.getElementById('fontSize').value),
+    primary_color: document.getElementById('primaryColor').value,
+    outline: Number(document.getElementById('outline').value),
+    margin_v: Number(document.getElementById('marginV').value),
+    encoder: document.getElementById('encoder').value,
+  };
+
+  const res = await fetch('/api/start', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  }).then(r => r.json());
+
+  if (!res.ok) {
+    finishUI();
+    errBox.textContent = res.error || '启动失败';
+    errBox.style.display = 'block';
+    return;
+  }
+  state.jobId = res.id;
+  pollJob();
+}
+
+function finishUI() {
+  document.getElementById('exportSelBtn').disabled = false;
+  document.getElementById('mergeBtn').disabled = state.clips.length === 0;
+  document.getElementById('cancelBtn').style.display = 'none';
+}
+
+async function pollJob() {
+  if (!state.jobId) return;
+  const st = await fetch('/api/status?id=' + state.jobId).then(r => r.json());
+  document.getElementById('progFill').style.width = (st.progress || 0) + '%';
+  document.getElementById('speedLabel').textContent = st.speed ? `速度 ${st.speed}` : '';
+
+  if (st.status === 'running') {
+    document.getElementById('statusLabel').textContent = `${st.stage || '处理中'} ${st.progress || 0}%`;
+    setTimeout(pollJob, 400);
+  } else {
+    finishUI();
+    if (st.status === 'done') {
+      state.outputPath = st.output_path;
+      document.getElementById('statusLabel').textContent =
+        `✅ 导出完成！耗时 ${st.elapsed}s · ${st.output_size_mb} MB`;
+      document.getElementById('openDirBtn').style.display = 'inline-block';
+    } else if (st.status === 'cancelled') {
+      document.getElementById('statusLabel').textContent = '已停止';
+    } else {
+      document.getElementById('statusLabel').textContent = '导出失败';
+      const errBox = document.getElementById('errBox');
+      errBox.textContent = st.error || '未知错误';
+      errBox.style.display = 'block';
+    }
+  }
+}
+
+async function cancelJob() {
+  if (!state.jobId) return;
+  await fetch('/api/cancel', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: state.jobId }),
+  });
+}
+
+async function openOutputFolder() {
+  if (!state.outputPath) return;
+  await fetch('/api/open-folder', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: state.outputPath }),
+  });
+}
+
+function copyText(val, label) {
+  navigator.clipboard.writeText(val).then(() => {
+    document.getElementById('statusLabel').textContent = `✅ 已复制${label}：${val}`;
+  });
+}
+
+initEnv();
+</script>
+</body>
+</html>
