@@ -361,6 +361,14 @@
           <strong id="marginVVal">20</strong>
         </div>
         <div class="style-item hard-only">
+          <span>体积</span>
+          <select id="quality">
+            <option value="match">贴近原片体积（推荐）</option>
+            <option value="small">小体积省空间</option>
+            <option value="high">高画质高码率</option>
+          </select>
+        </div>
+        <div class="style-item hard-only">
           <select id="encoder">
             <option value="nvenc">N卡加速 (NVENC)</option>
             <option value="x264">CPU 通用 (x264)</option>
@@ -419,6 +427,7 @@ const state = {
   videoPath: '',
   videoName: '',
   duration: 0,
+  bitrateKbps: 0,
   cuts: [],           // 切割点数组（秒），按升序排列
   cutHistory: [],     // 用于撤销上一刀
   selectedSegIdx: 0,  // 当前选中的片段索引
@@ -482,6 +491,7 @@ function applyVideoMeta(res) {
   state.videoPath = res.path;
   state.videoName = res.name;
   state.duration = res.duration || 0;
+  state.bitrateKbps = res.bitrate_kbps || 0;
   state.cuts = [];
   state.cutHistory = [];
   state.selectedSegIdx = 0;
@@ -881,9 +891,11 @@ async function startExport(action) {
     action,
     video_path: state.videoPath,
     video_duration: state.duration,
+    video_bitrate_kbps: state.bitrateKbps,
     srt_path: state.srtPath,
     cues: state.cues,
     sub_mode: subMode,
+    quality: document.getElementById('quality').value,
     start_s: seg ? seg.start : 0,
     end_s: seg ? seg.end : state.duration,
     clips: state.clips,

@@ -130,29 +130,36 @@ def get_ffmpeg_version() -> str:
 
 
 def probe_video(path: str) -> dict:
-    info = {"duration": 0.0, "width": 0, "height": 0, "fps": 0.0}
+    info = {"duration": 0.0, "width": 0, "height": 0, "fps": 0.0, "bitrate_kbps": 0}
     try:
         r = subprocess.run(
             [
                 FFPROBE, "-v", "error",
-                "-show_entries", "format=duration:stream=codec_type,width,height,r_frame_rate",
+                "-show_entries", "format=duration,bit_rate:stream=codec_type,width,height,r_frame_rate,bit_rate",
                 "-of", "json", path
             ],
             capture_output=True, text=True, timeout=10, encoding="utf-8", errors="ignore"
         )
         data = json.loads(r.stdout or "{}")
-        dur = float(data.get("format", {}).get("duration") or 0)
+        fmt = data.get("format", {})
+        dur = float(fmt.get("duration") or 0)
         info["duration"] = round(dur, 3)
+        fmt_br = int(fmt.get("bit_rate") or 0)
+        vid_br = 0
         for st in data.get("streams", []):
             if st.get("codec_type") == "video":
                 info["width"] = int(st.get("width") or 0)
                 info["height"] = int(st.get("height") or 0)
+                vid_br = int(st.get("bit_rate") or 0)
                 rf = st.get("r_frame_rate", "0/1")
                 if "/" in rf:
                     a, b = rf.split("/", 1)
                     if float(b) > 0:
                         info["fps"] = round(float(a) / float(b), 2)
                 break
+        br = vid_br if vid_br > 0 else max(0, fmt_br - 192000)
+        if br > 0:
+            info["bitrate_kbps"] = max(200, int(round(br / 1000.0)))
     except Exception:
         pass
     return info
@@ -340,6 +347,10 @@ def run_ffmpeg_job(job_id: str, params: dict):
     outline = float(params.get("outline") if params.get("outline") is not None else 1.5)
     margin_v = int(params.get("margin_v") if params.get("margin_v") is not None else 20)
     encoder = params.get("encoder", "nvenc" if HAS_NVENC else "x264")
+    quality = (params.get("quality") or "match").strip().lower()  # match | small | high
+    src_kbps = int(params.get("video_bitrate_kbps") or 0)
+    if src_kbps <= 0:
+        src_kbps = int(probe_video(video_path).get("bitrate_kbps") or 0)
 
     style = (
         f"FontName={font_name},Fontsize={fontsize},"
@@ -348,11 +359,25 @@ def run_ffmpeg_job(job_id: str, params: dict):
     )
 
     def enc_args() -> list[str]:
+        if quality == "high":
+            crf, cq, cap_ratio = "20", "20", 0.0
+        elif quality == "small":
+            crf, cq, cap_ratio = "26", "28", 0.75
+        else:  # match: 贴近原片体积，自动按原片码率封顶防膨胀
+            crf, cq, cap_ratio = "23", "24", 1.05
+
+        cap_args: list[str] = []
+        if cap_ratio > 0 and src_kbps > 300:
+            max_k = max(400, int(round(src_kbps * cap_ratio)))
+            cap_args = ["-maxrate", f"{max_k}k", "-bufsize", f"{max_k * 2}k"]
+
         if encoder == "nvenc" and HAS_NVENC:
-            return ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20", "-b:v", "0", "-pix_fmt", "yuv420p",
-                    "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
-        return ["-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"]
+            return ["-c:v", "h264_nvenc", "-preset", "p4", "-cq", cq, "-b:v", "0"] + cap_args + [
+                "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"
+            ]
+        return ["-c:v", "libx264", "-preset", "fast", "-crf", crf] + cap_args + [
+            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2"
+        ]
 
     out_path = (params.get("output_path") or "").strip()
     if not out_path:
