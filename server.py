@@ -24,6 +24,63 @@ PORT = int(os.environ.get("FFSUB_PORT", "8765"))
 
 JOBS: dict[str, dict] = {}
 JOBS_LOCK = threading.Lock()
+LAST_DIRS: list[Path] = []
+UPLOAD_DIR = Path(tempfile.gettempdir()) / "ffsub_uploads"
+UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def remember_dir(fpath: str):
+    try:
+        d = Path(fpath).resolve().parent
+        if d.is_dir():
+            if d in LAST_DIRS:
+                LAST_DIRS.remove(d)
+            LAST_DIRS.insert(0, d)
+            del LAST_DIRS[8:]
+    except Exception:
+        pass
+
+
+def resolve_local_file(name: str, size: int) -> str:
+    """Fast local lookup by exact filename + byte size to avoid copying multi-GB videos."""
+    if not name or size <= 0:
+        return ""
+    home = Path.home()
+    roots = list(LAST_DIRS) + [
+        ROOT,
+        ROOT.parent,
+        home / "Desktop",
+        home / "Downloads",
+        home / "Videos",
+    ]
+    seen = set()
+    for base in roots:
+        try:
+            b = base.resolve()
+        except Exception:
+            continue
+        if b in seen or not b.is_dir():
+            continue
+        seen.add(b)
+        cand = b / name
+        try:
+            if cand.is_file() and cand.stat().st_size == size:
+                return str(cand)
+        except Exception:
+            pass
+        # Check 1 level of subdirectories quickly
+        try:
+            for sub in b.iterdir():
+                if sub.is_dir() and not sub.name.startswith("."):
+                    c2 = sub / name
+                    try:
+                        if c2.is_file() and c2.stat().st_size == size:
+                            return str(c2)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+    return ""
 
 
 def find_bin(name: str) -> str:
@@ -582,7 +639,67 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if parsed.path == "/api/upload-video":
+            raw_name = urllib.parse.unquote((qs.get("name") or ["video.mp4"])[0])
+            safe_name = re.sub(r'[<>:"/\\|?*]', "_", Path(raw_name).name) or "video.mp4"
+            dst = UPLOAD_DIR / safe_name
+            total = int(self.headers.get("Content-Length", "0") or 0)
+            rem = total
+            with open(dst, "wb") as f:
+                while rem > 0:
+                    chunk = self.rfile.read(min(1048576, rem))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    rem -= len(chunk)
+            meta = probe_video(str(dst))
+            self._json({
+                "ok": True,
+                "path": str(dst),
+                "name": safe_name,
+                "size_mb": round(dst.stat().st_size / (1024 * 1024), 2),
+                **meta,
+            })
+            return
+
         body = self._read_json()
+
+        if parsed.path == "/api/resolve-video":
+            name = (body.get("name") or "").strip()
+            size = int(body.get("size") or 0)
+            found = resolve_local_file(name, size)
+            if not found:
+                self._json({"ok": False})
+                return
+            p = Path(found)
+            remember_dir(found)
+            meta = probe_video(found)
+            self._json({
+                "ok": True,
+                "path": found,
+                "name": p.name,
+                "size_mb": round(p.stat().st_size / (1024 * 1024), 2),
+                **meta,
+            })
+            return
+
+        if parsed.path == "/api/upload-srt":
+            raw_name = (body.get("name") or "subtitle.srt").strip()
+            text = body.get("text") or ""
+            safe_name = re.sub(r'[<>:"/\\|?*]', "_", Path(raw_name).name) or "subtitle.srt"
+            dst = UPLOAD_DIR / safe_name
+            dst.write_text(text, encoding="utf-8")
+            cues = parse_srt(str(dst))
+            self._json({
+                "ok": True,
+                "path": str(dst),
+                "name": safe_name,
+                "cue_count": len(cues),
+                "cues": cues,
+            })
+            return
 
         if parsed.path == "/api/pick-file":
             kind = body.get("kind", "video")
@@ -591,6 +708,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False, "cancelled": not bool(fpath)})
                 return
             p = Path(fpath)
+            remember_dir(fpath)
             if kind == "srt":
                 cues = parse_srt(fpath)
                 self._json({

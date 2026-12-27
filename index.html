@@ -246,9 +246,22 @@
     transition: 0.12s;
   }
   .copy-tag:hover { border-color: var(--accent2); color: var(--accent2); }
+  .drop-overlay {
+    position: fixed; inset: 0; z-index: 999;
+    background: rgba(15, 17, 21, 0.86);
+    border: 4px dashed var(--accent2);
+    display: none; align-items: center; justify-content: center;
+    flex-direction: column; gap: 12px; pointer-events: none;
+  }
+  .drop-overlay.show { display: flex; }
 </style>
 </head>
 <body>
+<div id="dropOverlay" class="drop-overlay">
+  <div style="font-size:52px">📂</div>
+  <div style="font-size:24px;font-weight:900;color:var(--accent2)">松开鼠标，立即导入视频或 SRT 字幕</div>
+  <div style="font-size:14px;color:var(--muted)">支持单独拖入，也支持把视频和字幕文件一起拖进来</div>
+</div>
 <header>
   <div class="brand">
     <span>🎬 FFmpeg 字幕剪辑 &amp; 合并工坊</span>
@@ -269,8 +282,8 @@
       <div id="subOverlay" class="sub-overlay"></div>
       <div id="placeholder" class="placeholder">
         <div style="font-size:40px">🎞️</div>
-        <div style="font-weight:700;color:var(--text)">点进度条/点台词精准定位 → 按「切割」分段 → 选中任意一段直接导出</div>
-        <div style="font-size:12px">支持：单段直接导出 · 多段加入合并列表一键拼接 · 双击台词改错别字</div>
+        <div style="font-weight:700;color:var(--text)">直接把视频 / SRT 字幕拖进窗口，或点击下方按钮选择</div>
+        <div style="font-size:12px">支持同时拖入视频与字幕 · 点台词秒跳 · 按 S 切割 · 硬字幕/无损软字幕导出</div>
         <div style="display:flex;gap:10px;margin-top:4px">
           <button class="btn primary" onclick="pickFile('video')">📂 选择视频</button>
           <button class="btn" onclick="pickFile('srt')">📝 导入字幕</button>
@@ -465,6 +478,33 @@ async function initEnv() {
   syncStyle();
 }
 
+function applyVideoMeta(res) {
+  state.videoPath = res.path;
+  state.videoName = res.name;
+  state.duration = res.duration || 0;
+  state.cuts = [];
+  state.cutHistory = [];
+  state.selectedSegIdx = 0;
+  state.clips = [];
+  document.getElementById('fileBadge').textContent =
+    `${res.name} (${res.width}×${res.height} · ${fmtClock(state.duration)} · ${res.size_mb}MB)`;
+  document.getElementById('placeholder').style.display = 'none';
+  player.src = '/api/media?path=' + encodeURIComponent(res.path);
+  renderTrack();
+  renderBasket();
+}
+
+function applySrtMeta(res) {
+  state.srtPath = res.path;
+  state.srtName = res.name;
+  state.cues = res.cues || [];
+  state.edited = false;
+  document.getElementById('saveSrtBtn').style.display = 'none';
+  document.getElementById('subCount').textContent = `${res.name}（共 ${state.cues.length} 句）`;
+  renderSubList();
+  renderOverlay();
+}
+
 async function pickFile(kind) {
   const res = await fetch('/api/pick-file', {
     method: 'POST',
@@ -472,32 +512,78 @@ async function pickFile(kind) {
     body: JSON.stringify({ kind }),
   }).then(r => r.json());
   if (!res.ok) return;
-
-  if (kind === 'video') {
-    state.videoPath = res.path;
-    state.videoName = res.name;
-    state.duration = res.duration || 0;
-    state.cuts = [];
-    state.cutHistory = [];
-    state.selectedSegIdx = 0;
-    state.clips = [];
-    document.getElementById('fileBadge').textContent =
-      `${res.name} (${res.width}×${res.height} · ${fmtClock(state.duration)} · ${res.size_mb}MB)`;
-    document.getElementById('placeholder').style.display = 'none';
-    player.src = '/api/media?path=' + encodeURIComponent(res.path);
-    renderTrack();
-    renderBasket();
-  } else {
-    state.srtPath = res.path;
-    state.srtName = res.name;
-    state.cues = res.cues || [];
-    state.edited = false;
-    document.getElementById('saveSrtBtn').style.display = 'none';
-    document.getElementById('subCount').textContent = `${res.name}（共 ${state.cues.length} 句）`;
-    renderSubList();
-    renderOverlay();
-  }
+  if (kind === 'video') applyVideoMeta(res);
+  else applySrtMeta(res);
 }
+
+/* 全窗口拖拽导入视频 / SRT 字幕（支持同时拖入） */
+(function initDragDrop() {
+  const overlay = document.getElementById('dropOverlay');
+  let dragDepth = 0;
+  const videoExts = /\.(mp4|mkv|mov|avi|ts|m2ts|wmv|flv|webm)$/i;
+  const subExts = /\.(srt|ass|vtt)$/i;
+
+  window.addEventListener('dragenter', e => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+    dragDepth++;
+    overlay.classList.add('show');
+  });
+  window.addEventListener('dragover', e => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    e.preventDefault();
+  });
+  window.addEventListener('dragleave', e => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) overlay.classList.remove('show');
+  });
+  window.addEventListener('drop', async e => {
+    e.preventDefault();
+    dragDepth = 0;
+    overlay.classList.remove('show');
+    const files = Array.from(e.dataTransfer?.files || []);
+    if (!files.length) return;
+
+    for (const file of files) {
+      if (subExts.test(file.name)) {
+        document.getElementById('statusLabel').textContent = `正在导入字幕：${file.name}…`;
+        const text = await file.text();
+        const res = await fetch('/api/upload-srt', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: file.name, text }),
+        }).then(r => r.json());
+        if (res.ok) {
+          applySrtMeta(res);
+          document.getElementById('statusLabel').textContent = `✅ 已拖入字幕：${res.name}（${res.cue_count}句）`;
+        }
+      } else if (videoExts.test(file.name)) {
+        document.getElementById('statusLabel').textContent = `正在定位本地视频：${file.name}…`;
+        const fast = await fetch('/api/resolve-video', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: file.name, size: file.size }),
+        }).then(r => r.json());
+        if (fast.ok) {
+          applyVideoMeta(fast);
+          document.getElementById('statusLabel').textContent = `✅ 已零拷贝秒载视频：${fast.name}`;
+        } else {
+          document.getElementById('statusLabel').textContent = `正在本地导入视频 ${file.name} (${(file.size / 1048576).toFixed(1)}MB)…`;
+          const up = await fetch('/api/upload-video?name=' + encodeURIComponent(file.name), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: file,
+          }).then(r => r.json());
+          if (up.ok) {
+            applyVideoMeta(up);
+            document.getElementById('statusLabel').textContent = `✅ 已拖入视频：${up.name}`;
+          }
+        }
+      }
+    }
+  });
+})();
 
 /* 渲染分段轨道：点击只跳转并选中对应段，不切割 */
 function renderTrack() {
