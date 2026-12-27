@@ -267,10 +267,12 @@ def run_ffmpeg_job(job_id: str, params: dict):
     video_path = params["video_path"]
     vp = Path(video_path)
     action = params.get("action", "clip")  # clip | full | merge
-    burn_sub = bool(params.get("burn_sub", True))
+    sub_mode = (params.get("sub_mode") or "").strip().lower()
+    if sub_mode not in ("hard", "soft", "none"):
+        sub_mode = "hard" if bool(params.get("burn_sub", True)) else "none"
     cues = params.get("cues") or []
     srt_path = (params.get("srt_path") or "").strip()
-    if burn_sub and not cues and srt_path and os.path.isfile(srt_path):
+    if sub_mode != "none" and not cues and srt_path and os.path.isfile(srt_path):
         cues = parse_srt(srt_path)
 
     total_dur = float(params.get("video_duration") or 0.0)
@@ -297,7 +299,10 @@ def run_ffmpeg_job(job_id: str, params: dict):
 
     out_path = (params.get("output_path") or "").strip()
     if not out_path:
-        tag = {"clip": "clip", "full": "sub", "merge": "merged"}.get(action, "out")
+        if sub_mode == "soft":
+            tag = {"clip": "softsub", "full": "softsub", "merge": "merged_softsub"}.get(action, "softsub")
+        else:
+            tag = {"clip": "clip", "full": "sub", "merge": "merged"}.get(action, "out")
         out_path = unique_output_path(vp, tag)
 
     tmp_dir = tempfile.mkdtemp(prefix="ffsub_")
@@ -311,6 +316,8 @@ def run_ffmpeg_job(job_id: str, params: dict):
                 raise RuntimeError("合并列表为空，请先添加至少 1 个片段")
             total_span = sum(max(0.1, float(c["end"]) - float(c["start"])) for c in clips)
             seg_files = []
+            merged_cues: list[dict] = []
+            cum_offset = 0.0
             acc_pct = 0.0
 
             for idx, clip in enumerate(clips):
@@ -327,34 +334,60 @@ def run_ffmpeg_job(job_id: str, params: dict):
                 seg_out = os.path.join(tmp_dir, f"seg_{idx:03d}.mp4")
                 cmd = [FFMPEG, "-hide_banner", "-y", "-ss", f"{st:.3f}", "-i", video_path, "-t", f"{dur:.3f}"]
 
-                if burn_sub and cues:
+                if sub_mode == "hard" and cues:
                     srt_name = f"seg_{idx:03d}.srt"
                     cnt = write_cues_to_srt(cues, os.path.join(tmp_dir, srt_name), offset_s=st, max_dur_s=dur)
                     if cnt > 0:
                         cmd += ["-vf", f"subtitles={srt_name}:force_style='{style}'"]
+                elif sub_mode == "soft" and cues:
+                    for c in cues:
+                        cs = float(c["start"]) - st
+                        ce = float(c["end"]) - st
+                        if ce <= 0.01 or cs >= dur:
+                            continue
+                        merged_cues.append({
+                            "start": round(cum_offset + max(0.0, cs), 3),
+                            "end": round(cum_offset + min(dur, ce), 3),
+                            "text": c.get("text", ""),
+                        })
 
                 cmd += enc_args() + ["-progress", "pipe:1", "-nostats", seg_out]
                 rc, err_lines = run_single_ffmpeg(cmd, tmp_dir, job, acc_pct, span_pct, dur)
                 if rc != 0:
                     raise RuntimeError("\n".join(err_lines[-8:]) or f"第 {idx + 1} 段处理失败 (code {rc})")
                 seg_files.append(seg_out)
+                cum_offset += dur
                 acc_pct += span_pct
 
             with JOBS_LOCK:
                 if job.get("cancelled"):
                     job["status"] = "cancelled"
                     return
-                job["stage"] = "正在无损拼接所有片段…"
+                job["stage"] = "正在无损拼接并封装字幕…" if (sub_mode == "soft" and merged_cues) else "正在无损拼接所有片段…"
 
             concat_txt = os.path.join(tmp_dir, "concat.txt")
             Path(concat_txt).write_text(
                 "\n".join(f"file '{Path(f).name}'" for f in seg_files), encoding="utf-8"
             )
-            cmd_cat = [
-                FFMPEG, "-hide_banner", "-y", "-f", "concat", "-safe", "0",
-                "-i", "concat.txt", "-c", "copy", "-movflags", "+faststart",
-                "-progress", "pipe:1", "-nostats", out_path
-            ]
+            if sub_mode == "soft" and merged_cues:
+                merged_srt = os.path.join(tmp_dir, "merged.srt")
+                write_cues_to_srt(merged_cues, merged_srt)
+                cmd_cat = [
+                    FFMPEG, "-hide_banner", "-y",
+                    "-f", "concat", "-safe", "0", "-i", "concat.txt",
+                    "-i", "merged.srt",
+                    "-map", "0:v", "-map", "0:a?", "-map", "1:0",
+                    "-c:v", "copy", "-c:a", "copy", "-c:s", "mov_text",
+                    "-metadata:s:s:0", "language=chi", "-disposition:s:0", "default",
+                    "-movflags", "+faststart",
+                    "-progress", "pipe:1", "-nostats", out_path
+                ]
+            else:
+                cmd_cat = [
+                    FFMPEG, "-hide_banner", "-y", "-f", "concat", "-safe", "0",
+                    "-i", "concat.txt", "-c", "copy", "-movflags", "+faststart",
+                    "-progress", "pipe:1", "-nostats", out_path
+                ]
             rc, err_lines = run_single_ffmpeg(cmd_cat, tmp_dir, job, 94.0, 6.0, total_span)
             if rc != 0:
                 raise RuntimeError("\n".join(err_lines[-8:]) or f"合并拼接失败 (code {rc})")
@@ -364,22 +397,57 @@ def run_ffmpeg_job(job_id: str, params: dict):
             dur = max(0.1, ed - st) if ed > st else max(0.1, total_dur)
             use_trim = action == "clip" and (st > 0.01 or (ed > st and ed < total_dur - 0.05))
 
-            with JOBS_LOCK:
-                job["stage"] = "正在压制导出…"
+            if sub_mode == "soft":
+                with JOBS_LOCK:
+                    job["stage"] = "正在无损封装软字幕…"
+                cmd = [FFMPEG, "-hide_banner", "-y"]
+                if use_trim and st > 0.01:
+                    cmd += ["-ss", f"{st:.3f}"]
+                cmd += ["-i", video_path]
+                if use_trim and ed > st:
+                    cmd += ["-t", f"{dur:.3f}"]
 
-            cmd = [FFMPEG, "-hide_banner", "-y"]
-            if use_trim and st > 0.01:
-                cmd += ["-ss", f"{st:.3f}"]
-            cmd += ["-i", video_path]
-            if use_trim and ed > st:
-                cmd += ["-t", f"{dur:.3f}"]
+                has_sub_file = False
+                if cues:
+                    cnt = write_cues_to_srt(
+                        cues, os.path.join(tmp_dir, "sub.srt"),
+                        offset_s=st if use_trim else 0.0,
+                        max_dur_s=dur if use_trim else None,
+                    )
+                    if cnt > 0:
+                        has_sub_file = True
+                        cmd += ["-i", "sub.srt"]
 
-            if burn_sub and cues:
-                cnt = write_cues_to_srt(cues, os.path.join(tmp_dir, "sub.srt"), offset_s=st if use_trim else 0.0, max_dur_s=dur if use_trim else None)
-                if cnt > 0:
-                    cmd += ["-vf", f"subtitles=sub.srt:force_style='{style}'"]
+                if has_sub_file:
+                    cmd += [
+                        "-map", "0:v", "-map", "0:a?", "-map", "1:0",
+                        "-c:v", "copy", "-c:a", "copy", "-c:s", "mov_text",
+                        "-metadata:s:s:0", "language=chi", "-disposition:s:0", "default",
+                    ]
+                else:
+                    cmd += ["-c", "copy"]
+                cmd += ["-avoid_negative_ts", "make_zero", "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", out_path]
+            else:
+                with JOBS_LOCK:
+                    job["stage"] = "正在压制导出…"
+                cmd = [FFMPEG, "-hide_banner", "-y"]
+                if use_trim and st > 0.01:
+                    cmd += ["-ss", f"{st:.3f}"]
+                cmd += ["-i", video_path]
+                if use_trim and ed > st:
+                    cmd += ["-t", f"{dur:.3f}"]
 
-            cmd += enc_args() + ["-movflags", "+faststart", "-progress", "pipe:1", "-nostats", out_path]
+                if sub_mode == "hard" and cues:
+                    cnt = write_cues_to_srt(
+                        cues, os.path.join(tmp_dir, "sub.srt"),
+                        offset_s=st if use_trim else 0.0,
+                        max_dur_s=dur if use_trim else None,
+                    )
+                    if cnt > 0:
+                        cmd += ["-vf", f"subtitles=sub.srt:force_style='{style}'"]
+
+                cmd += enc_args() + ["-movflags", "+faststart", "-progress", "pipe:1", "-nostats", out_path]
+
             rc, err_lines = run_single_ffmpeg(cmd, tmp_dir, job, 0.0, 100.0, dur)
             if rc != 0:
                 with JOBS_LOCK:

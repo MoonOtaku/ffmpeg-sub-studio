@@ -315,34 +315,39 @@
       </div>
     </div>
 
-    <!-- 字幕样式与导出进度 -->
+    <!-- 字幕模式、样式与导出进度 -->
     <div class="card">
       <div class="style-bar">
-        <label class="style-item" style="font-weight:700;color:var(--text);cursor:pointer">
-          <input type="checkbox" id="burnSub" checked onchange="renderOverlay()"> 压制硬字幕
-        </label>
         <div class="style-item">
+          <span style="font-weight:700;color:var(--accent2)">字幕模式</span>
+          <select id="subMode" onchange="onSubModeChange()">
+            <option value="hard">压制硬字幕（烧进画面）</option>
+            <option value="soft">封装软字幕（无损秒封·可开关）</option>
+            <option value="none">不带字幕（纯裁剪/合并）</option>
+          </select>
+        </div>
+        <div class="style-item hard-only">
           <span>字号</span>
           <input id="fontSize" type="range" min="12" max="42" value="20" oninput="syncStyle()">
           <strong id="fontSizeVal">20</strong>
         </div>
-        <div class="style-item">
+        <div class="style-item hard-only">
           <span>颜色</span>
           <input id="primaryColor" type="color" value="#ffffff" oninput="syncStyle()">
           <button class="btn sm" onclick="setColor('#ffffff')">白</button>
           <button class="btn sm" onclick="setColor('#ffd23f')">黄</button>
         </div>
-        <div class="style-item">
+        <div class="style-item hard-only">
           <span>描边</span>
           <input id="outline" type="range" min="0" max="4" step="0.5" value="1.5" oninput="syncStyle()">
           <strong id="outlineVal">1.5</strong>
         </div>
-        <div class="style-item">
+        <div class="style-item hard-only">
           <span>底距</span>
           <input id="marginV" type="range" min="5" max="80" value="20" oninput="syncStyle()">
           <strong id="marginVVal">20</strong>
         </div>
-        <div class="style-item">
+        <div class="style-item hard-only">
           <select id="encoder">
             <option value="nvenc">N卡加速 (NVENC)</option>
             <option value="x264">CPU 通用 (x264)</option>
@@ -738,8 +743,17 @@ function syncStyle() {
     `0 0 ${ol * 2}px #000, ${ol}px ${ol}px 0 #000, -${ol}px -${ol}px 0 #000, ${ol}px -${ol}px 0 #000, -${ol}px ${ol}px 0 #000`;
 }
 
+function onSubModeChange() {
+  const mode = document.getElementById('subMode').value;
+  document.querySelectorAll('.hard-only').forEach(el => {
+    el.style.opacity = mode === 'hard' ? '1' : '0.4';
+  });
+  renderOverlay();
+}
+
 function renderOverlay() {
-  const show = document.getElementById('burnSub').checked;
+  const mode = document.getElementById('subMode').value;
+  const show = mode !== 'none';
   if (!state.cues.length) { subOverlay.textContent = ''; return; }
   const t = player.currentTime;
   const idx = state.cues.findIndex(c => t >= c.start && t <= c.end);
@@ -768,14 +782,14 @@ async function startExport(action) {
     return;
   }
   const seg = getSelectedSegment();
-  const burnSub = document.getElementById('burnSub').checked;
+  const subMode = document.getElementById('subMode').value;
 
   document.getElementById('exportSelBtn').disabled = true;
   document.getElementById('mergeBtn').disabled = true;
   document.getElementById('cancelBtn').style.display = 'inline-block';
   document.getElementById('openDirBtn').style.display = 'none';
   document.getElementById('progFill').style.width = '2%';
-  document.getElementById('statusLabel').textContent = '正在启动 FFmpeg…';
+  document.getElementById('statusLabel').textContent = subMode === 'soft' ? '正在无损封装软字幕…' : '正在启动 FFmpeg…';
 
   const payload = {
     action,
@@ -783,7 +797,7 @@ async function startExport(action) {
     video_duration: state.duration,
     srt_path: state.srtPath,
     cues: state.cues,
-    burn_sub: burnSub,
+    sub_mode: subMode,
     start_s: seg ? seg.start : 0,
     end_s: seg ? seg.end : state.duration,
     clips: state.clips,
