@@ -620,10 +620,8 @@ function clearSelectedCue() {
   if (state.selectedCueIdx < 0) return;
   state.selectedCueIdx = -1;
   updateSyncOffsetUI();
-  const list = document.getElementById('subList');
-  const prevScroll = list ? list.scrollTop : 0;
-  renderSubList();
-  if (list) list.scrollTop = prevScroll;
+  const prevSel = document.querySelector('#subList .sub-item.selected');
+  if (prevSel) prevSel.classList.remove('selected');
 }
 
 async function pickFile(kind) {
@@ -878,12 +876,12 @@ function renderSubList() {
       state.previewStopAt = null;
       state.selectedCueIdx = idx;
       updateSyncOffsetUI();
+      const prevSel = list.querySelector('.sub-item.selected');
+      if (prevSel && prevSel !== el) prevSel.classList.remove('selected');
+      el.classList.add('selected');
       player.pause();
       player.currentTime = c.start;
       updatePlayhead();
-      const prevScroll = list.scrollTop;
-      renderSubList();
-      list.scrollTop = prevScroll;
       renderOverlay();
     };
     el.ondblclick = (e) => {
