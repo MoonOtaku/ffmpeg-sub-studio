@@ -209,6 +209,16 @@
   }
   .sub-search:focus { border-color: var(--accent2); }
   .sub-hint { font-size: 11px; color: var(--muted); margin-bottom: 8px; display: flex; justify-content: space-between; }
+  .sync-bar {
+    display: flex; align-items: center; gap: 5px; flex-wrap: wrap;
+    background: var(--panel2); border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 8px; margin-bottom: 8px; font-size: 12px;
+  }
+  .sync-val {
+    font-weight: 800; min-width: 48px; text-align: center;
+    color: var(--muted); font-variant-numeric: tabular-nums;
+  }
+  .sync-val.shifted { color: var(--accent2); }
   .sub-list {
     flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 6px;
     padding-right: 4px;
@@ -396,6 +406,15 @@
         <input id="subSearch" class="sub-search" placeholder="🔍 搜索台词关键词快速定位…" oninput="renderSubList()">
         <button class="btn sm" id="saveSrtBtn" style="display:none" onclick="saveEditedSrt()">💾 另存SRT</button>
       </div>
+      <div class="sync-bar" title="边播放边微调，左侧视频实时预览字幕立刻跟着移动">
+        <span style="color:var(--muted)">⏱ 偏移</span>
+        <span id="syncOffsetVal" class="sync-val">0.0s</span>
+        <button class="btn sm" onclick="shiftSubtitles(-0.5)">-0.5s</button>
+        <button class="btn sm" onclick="shiftSubtitles(-0.1)">-0.1s</button>
+        <button class="btn sm" onclick="shiftSubtitles(0.1)">+0.1s</button>
+        <button class="btn sm" onclick="shiftSubtitles(0.5)">+0.5s</button>
+        <button class="btn sm" style="margin-left:auto" onclick="resetSubtitleShift()">还原</button>
+      </div>
       <div class="sub-hint">
         <span id="subCount">未导入字幕</span>
         <span>单击跳转暂停 · 双击改错别字</span>
@@ -434,6 +453,8 @@ const state = {
   srtPath: '',
   srtName: '',
   cues: [],
+  rawCueTimes: [],    // 记录原始时间轴，用于无累积误差的平移与一键还原
+  subOffset: 0,       // 当前字幕偏移秒数
   edited: false,
   clips: [],          // 合并列表 [{start, end}]
   activeCueIdx: -1,
@@ -508,11 +529,57 @@ function applySrtMeta(res) {
   state.srtPath = res.path;
   state.srtName = res.name;
   state.cues = res.cues || [];
+  state.rawCueTimes = state.cues.map(c => ({ start: Number(c.start), end: Number(c.end) }));
+  state.subOffset = 0;
   state.edited = false;
+  updateSyncOffsetUI();
   document.getElementById('saveSrtBtn').style.display = 'none';
   document.getElementById('subCount').textContent = `${res.name}（共 ${state.cues.length} 句）`;
   renderSubList();
   renderOverlay();
+}
+
+function updateSyncOffsetUI() {
+  const el = document.getElementById('syncOffsetVal');
+  if (!el) return;
+  const v = Number(state.subOffset.toFixed(1));
+  el.textContent = (v > 0 ? '+' : '') + v.toFixed(1) + 's';
+  el.classList.toggle('shifted', Math.abs(v) > 0.001);
+}
+
+function applySubtitleOffset(newOffset) {
+  if (!state.cues.length) return;
+  state.subOffset = Math.round(newOffset * 10) / 10;
+  for (let i = 0; i < state.cues.length; i++) {
+    const raw = state.rawCueTimes[i];
+    if (!raw) continue;
+    const ns = Math.max(0, +(raw.start + state.subOffset).toFixed(3));
+    const ne = Math.max(ns + 0.05, +(raw.end + state.subOffset).toFixed(3));
+    state.cues[i].start = ns;
+    state.cues[i].end = ne;
+  }
+  updateSyncOffsetUI();
+  if (Math.abs(state.subOffset) > 0.001 || state.edited) {
+    document.getElementById('saveSrtBtn').style.display = 'inline-block';
+  } else {
+    document.getElementById('saveSrtBtn').style.display = 'none';
+  }
+  // 保持滚动位置不跳动，同时实时更新右侧时间戳与画面字幕
+  const list = document.getElementById('subList');
+  const prevScroll = list ? list.scrollTop : 0;
+  renderSubList();
+  if (list) list.scrollTop = prevScroll;
+  renderOverlay();
+}
+
+function shiftSubtitles(delta) {
+  if (!state.cues.length) return;
+  applySubtitleOffset(state.subOffset + delta);
+}
+
+function resetSubtitleShift() {
+  if (!state.cues.length || Math.abs(state.subOffset) < 0.001) return;
+  applySubtitleOffset(0);
 }
 
 async function pickFile(kind) {
