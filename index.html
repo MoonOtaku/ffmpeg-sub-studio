@@ -229,6 +229,7 @@
   }
   .sub-item:hover { border-color: #465066; background: #252b37; }
   .sub-item.active { border-color: var(--accent2); background: rgba(255, 210, 63, 0.12); }
+  .sub-item.selected { border-color: var(--accent); background: rgba(255, 90, 60, 0.18); box-shadow: inset 3px 0 0 var(--accent); }
   .sub-item-head { font-size: 11px; color: var(--muted); margin-bottom: 4px; }
   .sub-text { font-size: 13px; line-height: 1.45; white-space: pre-wrap; color: var(--text); }
   .sub-edit {
@@ -406,13 +407,14 @@
         <input id="subSearch" class="sub-search" placeholder="🔍 搜索台词关键词快速定位…" oninput="renderSubList()">
         <button class="btn sm" id="saveSrtBtn" style="display:none" onclick="saveEditedSrt()">💾 另存SRT</button>
       </div>
-      <div class="sync-bar" title="边播放边微调，左侧视频实时预览字幕立刻跟着移动">
-        <span style="color:var(--muted)">⏱ 偏移</span>
+      <div class="sync-bar" title="选中某句时只偏移该句；清空选中时整体偏移全部字幕">
+        <span id="syncModeLabel" style="color:var(--muted);font-weight:700">⏱ 整体</span>
         <span id="syncOffsetVal" class="sync-val">0.0s</span>
         <button class="btn sm" onclick="shiftSubtitles(-0.5)">-0.5s</button>
         <button class="btn sm" onclick="shiftSubtitles(-0.1)">-0.1s</button>
         <button class="btn sm" onclick="shiftSubtitles(0.1)">+0.1s</button>
         <button class="btn sm" onclick="shiftSubtitles(0.5)">+0.5s</button>
+        <button class="btn sm" id="clearSelBtn" style="display:none;border-color:var(--accent);color:#ff9a87" onclick="clearSelectedCue()">清空选中</button>
         <button class="btn sm" style="margin-left:auto" onclick="resetSubtitleShift()">还原</button>
       </div>
       <div class="sub-hint">
@@ -454,7 +456,9 @@ const state = {
   srtName: '',
   cues: [],
   rawCueTimes: [],    // 记录原始时间轴，用于无累积误差的平移与一键还原
-  subOffset: 0,       // 当前字幕偏移秒数
+  cueOffsets: [],     // 单句独立偏移（秒）
+  subOffset: 0,       // 整体字幕偏移（秒）
+  selectedCueIdx: -1, // 当前选中的单句索引；-1 表示未选中（整体偏移）
   edited: false,
   clips: [],          // 合并列表 [{start, end}]
   activeCueIdx: -1,
@@ -530,7 +534,9 @@ function applySrtMeta(res) {
   state.srtName = res.name;
   state.cues = res.cues || [];
   state.rawCueTimes = state.cues.map(c => ({ start: Number(c.start), end: Number(c.end) }));
+  state.cueOffsets = state.cues.map(() => 0);
   state.subOffset = 0;
+  state.selectedCueIdx = -1;
   state.edited = false;
   updateSyncOffsetUI();
   document.getElementById('saveSrtBtn').style.display = 'none';
@@ -539,32 +545,46 @@ function applySrtMeta(res) {
   renderOverlay();
 }
 
-function updateSyncOffsetUI() {
-  const el = document.getElementById('syncOffsetVal');
-  if (!el) return;
-  const v = Number(state.subOffset.toFixed(1));
-  el.textContent = (v > 0 ? '+' : '') + v.toFixed(1) + 's';
-  el.classList.toggle('shifted', Math.abs(v) > 0.001);
+function hasAnyShift() {
+  return Math.abs(state.subOffset) > 0.001 || state.cueOffsets.some(v => Math.abs(v) > 0.001);
 }
 
-function applySubtitleOffset(newOffset) {
-  if (!state.cues.length) return;
-  state.subOffset = Math.round(newOffset * 10) / 10;
+function updateSyncOffsetUI() {
+  const modeEl = document.getElementById('syncModeLabel');
+  const valEl = document.getElementById('syncOffsetVal');
+  const clearBtn = document.getElementById('clearSelBtn');
+  if (!valEl || !modeEl) return;
+
+  const isSingle = state.selectedCueIdx >= 0 && state.selectedCueIdx < state.cues.length;
+  if (isSingle) {
+    const v = Number((state.cueOffsets[state.selectedCueIdx] || 0).toFixed(1));
+    modeEl.textContent = `⏱ 单句#${state.selectedCueIdx + 1}`;
+    modeEl.style.color = '#ff8570';
+    valEl.textContent = (v > 0 ? '+' : '') + v.toFixed(1) + 's';
+    valEl.classList.toggle('shifted', Math.abs(v) > 0.001);
+    if (clearBtn) clearBtn.style.display = 'inline-block';
+  } else {
+    const v = Number(state.subOffset.toFixed(1));
+    modeEl.textContent = '⏱ 整体';
+    modeEl.style.color = 'var(--muted)';
+    valEl.textContent = (v > 0 ? '+' : '') + v.toFixed(1) + 's';
+    valEl.classList.toggle('shifted', Math.abs(v) > 0.001);
+    if (clearBtn) clearBtn.style.display = 'none';
+  }
+}
+
+function recomputeAllCues() {
   for (let i = 0; i < state.cues.length; i++) {
     const raw = state.rawCueTimes[i];
     if (!raw) continue;
-    const ns = Math.max(0, +(raw.start + state.subOffset).toFixed(3));
-    const ne = Math.max(ns + 0.05, +(raw.end + state.subOffset).toFixed(3));
+    const totalOff = state.subOffset + (state.cueOffsets[i] || 0);
+    const ns = Math.max(0, +(raw.start + totalOff).toFixed(3));
+    const ne = Math.max(ns + 0.05, +(raw.end + totalOff).toFixed(3));
     state.cues[i].start = ns;
     state.cues[i].end = ne;
   }
   updateSyncOffsetUI();
-  if (Math.abs(state.subOffset) > 0.001 || state.edited) {
-    document.getElementById('saveSrtBtn').style.display = 'inline-block';
-  } else {
-    document.getElementById('saveSrtBtn').style.display = 'none';
-  }
-  // 保持滚动位置不跳动，同时实时更新右侧时间戳与画面字幕
+  document.getElementById('saveSrtBtn').style.display = (hasAnyShift() || state.edited) ? 'inline-block' : 'none';
   const list = document.getElementById('subList');
   const prevScroll = list ? list.scrollTop : 0;
   renderSubList();
@@ -574,12 +594,36 @@ function applySubtitleOffset(newOffset) {
 
 function shiftSubtitles(delta) {
   if (!state.cues.length) return;
-  applySubtitleOffset(state.subOffset + delta);
+  const isSingle = state.selectedCueIdx >= 0 && state.selectedCueIdx < state.cues.length;
+  if (isSingle) {
+    const idx = state.selectedCueIdx;
+    state.cueOffsets[idx] = Math.round(((state.cueOffsets[idx] || 0) + delta) * 10) / 10;
+  } else {
+    state.subOffset = Math.round((state.subOffset + delta) * 10) / 10;
+  }
+  recomputeAllCues();
 }
 
 function resetSubtitleShift() {
-  if (!state.cues.length || Math.abs(state.subOffset) < 0.001) return;
-  applySubtitleOffset(0);
+  if (!state.cues.length) return;
+  const isSingle = state.selectedCueIdx >= 0 && state.selectedCueIdx < state.cues.length;
+  if (isSingle) {
+    state.cueOffsets[state.selectedCueIdx] = 0;
+  } else {
+    state.subOffset = 0;
+    state.cueOffsets = state.cues.map(() => 0);
+  }
+  recomputeAllCues();
+}
+
+function clearSelectedCue() {
+  if (state.selectedCueIdx < 0) return;
+  state.selectedCueIdx = -1;
+  updateSyncOffsetUI();
+  const list = document.getElementById('subList');
+  const prevScroll = list ? list.scrollTop : 0;
+  renderSubList();
+  if (list) list.scrollTop = prevScroll;
 }
 
 async function pickFile(kind) {
@@ -821,17 +865,25 @@ function renderSubList() {
   state.cues.forEach((c, idx) => {
     if (kw && !c.text.toLowerCase().includes(kw)) return;
     const el = document.createElement('div');
-    el.className = 'sub-item' + (idx === state.activeCueIdx ? ' active' : '');
+    const isSel = idx === state.selectedCueIdx;
+    const indOff = state.cueOffsets[idx] || 0;
+    el.className = 'sub-item' + (idx === state.activeCueIdx ? ' active' : '') + (isSel ? ' selected' : '');
     el.dataset.idx = idx;
-    el.innerHTML = `<div class="sub-item-head">#${idx + 1} · ${fmtClock(c.start)} → ${fmtClock(c.end)}</div><div class="sub-text"></div>`;
+    const offTag = Math.abs(indOff) > 0.001 ? ` · <span style="color:#ff8570">单句${indOff > 0 ? '+' : ''}${indOff.toFixed(1)}s</span>` : '';
+    el.innerHTML = `<div class="sub-item-head">#${idx + 1} · ${fmtClock(c.start)} → ${fmtClock(c.end)}${offTag}</div><div class="sub-text"></div>`;
     el.querySelector('.sub-text').textContent = c.text;
 
     el.onclick = () => {
       if (el.querySelector('textarea')) return;
       state.previewStopAt = null;
+      state.selectedCueIdx = idx;
+      updateSyncOffsetUI();
       player.pause();
       player.currentTime = c.start;
       updatePlayhead();
+      const prevScroll = list.scrollTop;
+      renderSubList();
+      list.scrollTop = prevScroll;
       renderOverlay();
     };
     el.ondblclick = (e) => {
