@@ -138,9 +138,19 @@
   .track-playhead {
     position: absolute; top: 0; bottom: 0; width: 3px;
     background: var(--accent2);
-    pointer-events: none;
+    cursor: ew-resize;
     z-index: 6;
     box-shadow: 0 0 8px rgba(255, 210, 63, 0.8);
+    touch-action: none;
+  }
+  .track-playhead::after {
+    content: "";
+    position: absolute; top: -4px; bottom: -4px; left: -8px; right: -8px;
+  }
+  .track-playhead.dragging {
+    width: 4px;
+    box-shadow: 0 0 14px rgba(255, 210, 63, 1);
+    cursor: grabbing;
   }
   .track-playhead::before {
     content: "";
@@ -739,32 +749,80 @@ function renderTrack() {
     el.title = `点击选中片段 ${idx + 1}（${fmtClock(seg.start)} → ${fmtClock(seg.end)}）并跳转播放头`;
     el.addEventListener('pointerdown', (e) => {
       e.stopPropagation();
-      const rect = bar.getBoundingClientRect();
-      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-      state.previewStopAt = null;
-      state.selectedSegIdx = idx;
-      player.currentTime = ratio * state.duration;
-      renderTrack();
+      startPlayheadDrag(e, idx);
     });
     bar.appendChild(el);
   });
   updatePlayhead();
 }
 
-/* 点击轨道空白处只跳转不切割 */
-document.getElementById('trackBar').addEventListener('pointerdown', (e) => {
-  if (!state.duration || e.target.classList.contains('track-seg')) return;
+/* 拖拽黄色播放头或在轨道上按住左右拖动，实时预览画面与字幕 */
+const trackDrag = { active: false, startX: 0, moved: false };
+
+function seekFromClientX(clientX, forceSegIdx) {
+  if (!state.duration) return;
   const bar = document.getElementById('trackBar');
   const rect = bar.getBoundingClientRect();
-  const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+  const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
   const t = ratio * state.duration;
   state.previewStopAt = null;
   player.currentTime = t;
   const segs = getSegments();
-  const hit = segs.findIndex(s => t >= s.start && t <= s.end);
-  if (hit >= 0) state.selectedSegIdx = hit;
-  renderTrack();
+  const hit = (typeof forceSegIdx === 'number')
+    ? forceSegIdx
+    : segs.findIndex(s => t >= s.start && t <= s.end);
+  if (hit >= 0 && hit !== state.selectedSegIdx) {
+    state.selectedSegIdx = hit;
+    const nodes = bar.querySelectorAll('.track-seg');
+    nodes.forEach((n, i) => n.classList.toggle('selected', i === hit));
+    const selSeg = segs[hit];
+    if (selSeg) {
+      document.getElementById('selBadge').textContent =
+        `当前选中：片段 ${hit + 1}/${segs.length}（${fmtClock(selSeg.start)} → ${fmtClock(selSeg.end)}，共 ${(selSeg.end - selSeg.start).toFixed(1)}s）`;
+    }
+  }
+  updatePlayhead();
+  renderOverlay();
+}
+
+function startPlayheadDrag(e, forceSegIdx) {
+  if (!state.duration) return;
+  e.preventDefault();
+  trackDrag.active = true;
+  trackDrag.startX = e.clientX;
+  trackDrag.moved = false;
+  document.getElementById('trackPlayhead').classList.add('dragging');
+  seekFromClientX(e.clientX, forceSegIdx);
+}
+
+document.getElementById('trackPlayhead').addEventListener('pointerdown', (e) => {
+  e.stopPropagation();
+  if (!player.paused) player.pause();
+  startPlayheadDrag(e, null);
 });
+
+document.getElementById('trackBar').addEventListener('pointerdown', (e) => {
+  if (!state.duration || e.target.classList.contains('track-seg') || e.target.id === 'trackPlayhead') return;
+  startPlayheadDrag(e, null);
+});
+
+window.addEventListener('pointermove', (e) => {
+  if (!trackDrag.active) return;
+  if (!trackDrag.moved && Math.abs(e.clientX - trackDrag.startX) > 2) {
+    trackDrag.moved = true;
+    if (!player.paused) player.pause();
+  }
+  seekFromClientX(e.clientX, null);
+});
+
+function stopPlayheadDrag() {
+  if (!trackDrag.active) return;
+  trackDrag.active = false;
+  document.getElementById('trackPlayhead').classList.remove('dragging');
+}
+window.addEventListener('pointerup', stopPlayheadDrag);
+window.addEventListener('pointercancel', stopPlayheadDrag);
+window.addEventListener('blur', stopPlayheadDrag);
 
 function splitAtPlayhead() {
   if (!state.duration) return;
