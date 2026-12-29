@@ -306,7 +306,7 @@
     <div class="card">
       <div class="track-head">
         <span style="color:var(--accent2);font-weight:700">
-          ✂️ 点击轨道跳转位置 · 按「切割 (S)」分成多段 · 点选任意一段即可导出
+          ✂️ 点击轨道跳转 · ←/→ 单按跳1帧、长按快进退 · 按「切割 (S)」分段
         </span>
         <span id="selBadge" style="font-weight:700;color:var(--text)">未加载视频</span>
       </div>
@@ -314,6 +314,9 @@
         <div class="track-playhead" id="trackPlayhead" style="left:0%"></div>
       </div>
       <div class="track-actions">
+        <button class="btn sm" id="stepBackBtn" title="单按后退1帧，按住不松手持续快退（快捷键 ←）">◀ 上一帧 (←)</button>
+        <span id="playheadClock" style="font-family:Consolas,monospace;font-size:12px;color:var(--accent2);background:#0f1115;border:1px solid var(--border);border-radius:6px;padding:4px 8px;min-width:86px;text-align:center">00:00.000</span>
+        <button class="btn sm" id="stepFwdBtn" title="单按前进1帧，按住不松手持续快进（快捷键 →）">下一帧 (→) ▶</button>
         <button class="btn yellow" onclick="splitAtPlayhead()">✂️ 在此处切割 (S)</button>
         <button class="btn sm" onclick="undoLastCut()">↩ 撤销上一刀</button>
         <button class="btn sm" onclick="resetCuts()">↺ 清空切割</button>
@@ -448,6 +451,7 @@ const state = {
   videoPath: '',
   videoName: '',
   duration: 0,
+  fps: 30,
   bitrateKbps: 0,
   cuts: [],           // 切割点数组（秒），按升序排列
   cutHistory: [],     // 用于撤销上一刀
@@ -474,6 +478,13 @@ function fmtClock(sec) {
   const s = Math.max(0, Number(sec) || 0);
   const m = Math.floor(s / 60);
   const r = (s - m * 60).toFixed(1).padStart(4, '0');
+  return `${String(m).padStart(2, '0')}:${r}`;
+}
+
+function fmtClockPrecise(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  const m = Math.floor(s / 60);
+  const r = (s - m * 60).toFixed(3).padStart(6, '0');
   return `${String(m).padStart(2, '0')}:${r}`;
 }
 
@@ -516,6 +527,7 @@ function applyVideoMeta(res) {
   state.videoPath = res.path;
   state.videoName = res.name;
   state.duration = res.duration || 0;
+  state.fps = (res.fps && res.fps > 1 && res.fps <= 240) ? res.fps : 30;
   state.bitrateKbps = res.bitrate_kbps || 0;
   state.cuts = [];
   state.cutHistory = [];
@@ -798,11 +810,88 @@ function previewRange(s, e) {
 }
 
 function updatePlayhead() {
+  const clockEl = document.getElementById('playheadClock');
+  if (clockEl) clockEl.textContent = fmtClockPrecise(player.currentTime || 0);
   if (!state.duration) return;
   document.getElementById('trackPlayhead').style.left = (player.currentTime / state.duration * 100) + '%';
 }
 
-/* 快捷键：空格 播放/暂停，S 切割 */
+/* 逐帧微调 & 长按快进/快退（支持键盘 ←/→ 与界面按钮） */
+const scrubCtrl = {
+  active: false,
+  dir: 0,
+  holdTimer: null,
+  repeatTimer: null,
+  startedAt: 0,
+};
+
+function seekDelta(deltaSec) {
+  if (!state.duration) return;
+  state.previewStopAt = null;
+  if (!player.paused) player.pause();
+  const next = Math.max(0, Math.min(state.duration, player.currentTime + deltaSec));
+  player.currentTime = next;
+  const segs = getSegments();
+  const hit = segs.findIndex(s => next >= s.start && next <= s.end);
+  if (hit >= 0 && hit !== state.selectedSegIdx) {
+    state.selectedSegIdx = hit;
+    renderTrack();
+  } else {
+    updatePlayhead();
+  }
+  renderOverlay();
+}
+
+function stepOneFrame(dir) {
+  const frameSec = 1 / (state.fps || 30);
+  seekDelta(dir * frameSec);
+}
+
+function startHoldScrub(dir) {
+  if (!state.duration) return;
+  if (scrubCtrl.active && scrubCtrl.dir === dir) return;
+  stopHoldScrub();
+  scrubCtrl.active = true;
+  scrubCtrl.dir = dir;
+  scrubCtrl.startedAt = performance.now();
+  // 按下瞬间先精准跳 1 帧
+  stepOneFrame(dir);
+  // 按住超过 260ms 不松手，自动进入平滑快进/快退（1.2秒后自动提速）
+  scrubCtrl.holdTimer = setTimeout(() => {
+    if (!scrubCtrl.active) return;
+    scrubCtrl.repeatTimer = setInterval(() => {
+      if (!scrubCtrl.active) return;
+      const heldMs = performance.now() - scrubCtrl.startedAt;
+      const stepSec = heldMs > 1200 ? 0.36 : 0.15;
+      seekDelta(scrubCtrl.dir * stepSec);
+    }, 60);
+  }, 260);
+}
+
+function stopHoldScrub() {
+  scrubCtrl.active = false;
+  scrubCtrl.dir = 0;
+  if (scrubCtrl.holdTimer) { clearTimeout(scrubCtrl.holdTimer); scrubCtrl.holdTimer = null; }
+  if (scrubCtrl.repeatTimer) { clearInterval(scrubCtrl.repeatTimer); scrubCtrl.repeatTimer = null; }
+}
+
+function bindHoldButton(id, dir) {
+  const btn = document.getElementById(id);
+  if (!btn) return;
+  btn.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    startHoldScrub(dir);
+  });
+  btn.addEventListener('pointerup', stopHoldScrub);
+  btn.addEventListener('pointerleave', stopHoldScrub);
+  btn.addEventListener('pointercancel', stopHoldScrub);
+}
+bindHoldButton('stepBackBtn', -1);
+bindHoldButton('stepFwdBtn', 1);
+window.addEventListener('pointerup', stopHoldScrub);
+window.addEventListener('blur', stopHoldScrub);
+
+/* 快捷键：空格 播放/暂停，S 切割，←/→ 单按跳1帧、长按快进/快退（捕获阶段拦截防止被原生播放器吞掉） */
 window.addEventListener('keydown', e => {
   if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
   if (!state.duration) return;
@@ -812,8 +901,20 @@ window.addEventListener('keydown', e => {
   } else if (e.key === 's' || e.key === 'S') {
     e.preventDefault();
     splitAtPlayhead();
+  } else if (e.key === 'ArrowLeft') {
+    e.preventDefault();
+    if (!e.repeat) startHoldScrub(-1);
+  } else if (e.key === 'ArrowRight') {
+    e.preventDefault();
+    if (!e.repeat) startHoldScrub(1);
   }
-});
+}, true);
+
+window.addEventListener('keyup', e => {
+  if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+    stopHoldScrub();
+  }
+}, true);
 
 /* 合并列表 */
 function addSelectedToBasket() {
